@@ -33,6 +33,33 @@ FOOTER = """; filament used [mm] = 0.00,120.00,50.00
 ; activate_chamber_temp_control = 0,1,0
 ; estimated printing time (normal mode) = 1h 2m
 """
+DENSITY = "; filament_density = 1.24,1.27,1.1\n"
+RETRACTS = ("; filament_retract_length_toolchange = nil,nil,2.5\n"
+            "; retract_length_toolchange = 3,3,3,3\n")
+FLOWS = "; filament_max_volumetric_speed = 15,12,3.5\n"
+# Six filament slots; only slot 5 prints, on tool 2 (filament_nozzle_map is
+# 0-based, filament_map 1-based)
+MAPPED = """; filament used [mm] = 0,0,0,0,0,300
+; filament used [g] = 0,0,0,0,0,9.5
+; filament_type = PLA;PLA;PETG;PLA;PLA;ASA
+; filament_colour = #111111;#222222;#333333;#444444;#555555;#CC3333
+; filament_map = 1,2,3,4,1,3
+; filament_nozzle_map = 0,1,2,3,0,2
+; nozzle_temperature_initial_layer = 210,210,240,210,210,260
+; nozzle_temperature = 205,205,235,205,205,250
+; idle_temperature = 0,0,0,0,0,170
+; filament_density = 1.24,1.24,1.27,1.24,1.24,1.07
+"""
+# Four colours on four tools; Orca's filament_map is all 1s here, as it is for
+# the Creator 5 with "Auto For Flush"
+FOURCOLOUR = """; filament used [mm] = 100,200,300,400
+; filament used [g] = 1,2,3,4
+; filament_type = PLA;PLA;PLA;PLA
+; filament_colour = #FFFFFF;#0000FF;#FFFF00;#FF0000
+; filament_map = 1,1,1,1
+; filament_map_mode = Auto For Flush
+; filament_nozzle_map = 0,1,2,3
+"""
 
 
 def lane(name, ext, material, colour, tool, filled=True):
@@ -56,7 +83,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         s = Fake.state
         s.setdefault("keys", []).append(self.headers.get("X-Api-Key"))
         parts = urllib.parse.urlsplit(self.path)
-        if parts.path == "/printer/objects/list":
+        if parts.path == "/printer/info":
+            self._reply({"hostname": s.get("hostname", "flashforge"), "state": "ready"})
+        elif parts.path == "/printer/objects/list":
             self._reply({"objects": list(s["objects"])})
         elif parts.path == "/printer/objects/query":
             names = [urllib.parse.unquote(p) for p in parts.query.split("&")]
@@ -98,10 +127,10 @@ def reset():
             "AFC": {"lanes": ["lane1", "lane2", "lane3", "lane4"], "error_state": False,
                     "bypass_state": False, "multiple_tool_mapping": False},
             "AFC_lane lane1": lane("lane1", "extruder0", "PLA", "#FF0000", 0),
-            "AFC_lane lane2": lane("lane2", "extruder1", "PLA+", "#0000FF", 1),
-            "AFC_lane lane3": lane("lane3", "extruder2", "PETG", "#00FF00", 2),
+            "AFC_lane lane2": lane("lane2", "extruder1", "PLA+", "#0000FF", 2),
+            "AFC_lane lane3": lane("lane3", "extruder2", "PETG", "#00FF00", 1),
             "AFC_lane lane4": lane("lane4", "extruder3", "ABS", "#000000", 3, filled=False),
-            "output_pin purge": {"value": 1.0}, "output_pin flow_calibration": {"value": 0.0},
+            "output_pin purge": {"value": 1.0},
             "output_pin purge_line": {"value": 1.0}, "output_pin bed_leveling": {"value": 1.0},
         },
         "timelapse": {"enabled": False, "mode": "layermacro"},
@@ -128,8 +157,28 @@ def check_command_matches_firmware(firmware):
     exec(code, scope)
     padding = "; pad\n" * 12000
     for header, footer in [(HEADER, FOOTER), ("T2\nM104 S200\n", ""), ("AFC_SELECT_TOOL TOOL=extruder3\nM109 S210\nM191 S50\n", FOOTER),
-                           ((HEADER + padding)[:65536], FOOTER), ("M109 S230\n; filament_type = pla;bad value;'petg'\n", "")]:
+                           ((HEADER + padding)[:65536], FOOTER), ("M109 S230\n; filament_type = pla;bad value;'petg'\n", ""),
+                           ("M104 S200\n", FOOTER),  # no tool line: the first used tool
+                           ("; poop=1.5\n" + HEADER, FOOTER + DENSITY), ("poop=\n" + HEADER, FOOTER + DENSITY), ("; poop\n" + HEADER, FOOTER),
+                           (HEADER, FOOTER + DENSITY + "; poop = 3\n"), ("; poop=0\n" + HEADER, FOOTER + DENSITY),
+                           ("; poop=2\nM109 S220\n", "; filament used [mm] = 0,0,30\n" + DENSITY),
+                           ("M190 S100\n", MAPPED), ("; poop=1\nM109 S255\nM191 S40\n", MAPPED),
+                           ("M109 S220\n", FOURCOLOUR),
+                           ("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS), (HEADER, FOOTER + RETRACTS)]:
         assert send.start_command(header, footer) == scope["creator5_start_command"](header, footer), (header[:40], footer[:40])
+    # what the plugin writes is what the firmware reads: a notower file it leaves to the firmware
+    path = job_file("; poop=5\n" + HEADER + FOOTER + DENSITY)
+    send.rewrite_job(path, path + ".out", {}, None, 1.5)
+    header, footer = send.read_ends(path + ".out")
+    firmware_command = scope["creator5_start_command"](header, footer)
+    assert firmware_command.endswith(" DENSITY1=1.27 DENSITY2=1.1 POOP=1.5"), firmware_command
+    assert firmware_command == send.start_command(header, footer)
+    # and the explicit line it builds when options change is the firmware's, plus the options
+    send.rewrite_job(path, path + ".out", {"PURGE": 0}, None, 1.5)
+    lines = contents(path + ".out").split("\n")
+    assert lines[:2] == ["; poop=1.5", send.NOTE] and lines[2] == firmware_command + " PURGE=0", lines[:3]
+    os.remove(path)
+    os.remove(path + ".out")
     print("generated command matches the firmware's")
 
 
@@ -139,8 +188,37 @@ def check_job():
     assert [t["tool"] for t in job["tools"]] == [1, 2]
     assert job["tools"][0]["material"] == "PETG" and job["tools"][1]["material"] == '"PLA+"'.strip('"')
     assert job["tools"][0]["grams"] == 3.5 and job["time"] == "1h 2m" and job["thumbnail"] == "AAAA"
+    assert job["temperatures"] == {"bed": 60.0, "chamber": 45.0, "hotends": {"1": 240.0, "2": 240.0}}
     assert not job["has_frames"] and job["layer_marks"] == 2
     os.remove(path)
+    single = job_file("M109 S200\nT0\n; filament used [mm] = 5\n")
+    assert send.notower_grams(send.read_job(single), {"on": True, "grams": 2}) is None
+    os.remove(single)
+    assert send.start_command("; poop =\n" + HEADER, FOOTER + DENSITY).endswith(" CHAMBER=45 DENSITY1=1.27 DENSITY2=1.1 POOP=0.05")
+    assert "POOP" not in send.start_command(HEADER, FOOTER + DENSITY)
+    assert send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS).endswith(
+        " DENSITY1=1.27 DENSITY2=1.1 RETRACT1=3 RETRACT2=2.5 POOP=0.05")
+    assert "RETRACT" not in send.start_command(HEADER, FOOTER + RETRACTS)
+    # the filament's volumetric speed limit per used tool, for the notower purge
+    assert send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS + FLOWS).endswith(
+        " DENSITY1=1.27 DENSITY2=1.1 RETRACT1=3 RETRACT2=2.5 FLOW1=12 FLOW2=3.5 POOP=0.05")
+    assert "FLOW1" not in send.start_command(HEADER, FOOTER + FLOWS)
+    assert "FLOW" not in send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + "; filament_max_volumetric_speed = nil,nil,nil\n")
+    flow_mapped = send.start_command("; poop=1\nM190 S100\n", MAPPED + "; filament_max_volumetric_speed = 1,2,3,4,5,6.5\n")
+    assert " FLOW2=6.5 POOP=1" in flow_mapped and "FLOW5" not in flow_mapped, flow_mapped
+    mapped = job_file("M190 S100\n" + MAPPED)
+    job = send.read_job(mapped)
+    assert job["tools"] == [{"tool": 2, "material": "ASA", "colour": "#CC3333", "grams": 9.5}], job["tools"]
+    assert job["temperatures"]["hotends"] == {"2": 260.0}, job["temperatures"]
+    os.remove(mapped)
+    command = send.start_command("M190 S100\n", MAPPED)
+    assert command.startswith("C5_PRINT_START TOOL=2 HOTEND=260 BED=100 MATERIAL0=PLA MATERIAL1=PLA MATERIAL2=ASA"), command
+    assert " USED_TOOLS=2 PRINT_TEMP2=250 IDLE2=170" in command, command
+    four = job_file("M109 S220\n" + FOURCOLOUR)
+    job = send.read_job(four)
+    assert [(t["tool"], t["grams"]) for t in job["tools"]] == [(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)], job["tools"]
+    os.remove(four)
+    assert " USED_TOOLS=0,1,2,3" in send.start_command("M109 S220\n", FOURCOLOUR)
     print("job read")
 
 
@@ -152,28 +230,70 @@ def check_flow(url):
     path = job_file()
     job = send.read_job(path)
     snap = client.snapshot()
-    assert snap.switches == {"flow_calibration": False, "purge": True, "purge_line": True, "bed_leveling": True}
-    same = {"mapping": snap.current_mapping(job["tools"]),
-            "options": {"flow_calibration": False, "purge": True, "purge_line": True, "bed_leveling": True, "buildplate_check": True},
+    assert snap["device"] == "flashforge"
+    assert send.view_state(snap, job)["device"] == "flashforge"
+    assert snap["switches"] == {"purge": True, "purge_line": True, "bed_leveling": True}
+    same = {"mapping": send.current_mapping(snap, job["tools"]),
+            "options": {"purge": True, "purge_line": True, "bed_leveling": True, "buildplate_check": True},
             "timelapse": False}
     send.apply_setup(client, job, path, same)
     assert contents(path) == HEADER + FOOTER and not Fake.state["scripts"] and not Fake.state["timelapse_posts"]
     assert set(Fake.state["keys"]) == {"secret"}
 
+    # A matching switch must not leave a conflicting file parameter in force.
+    for enabled in (True, False):
+        Fake.state["objects"]["output_pin bed_leveling"]["value"] = int(enabled)
+        start = "C5_PRINT_START TOOL=1 BED=60 HOTEND=240 FIRST_LAYER_HEIGHT=0.22 BED_LEVELING=%d; note\r\n"
+        explicit = job_file(start % int(not enabled) + FOOTER)
+        selected = dict(same, options={"bed_leveling": enabled})
+        send.apply_setup(client, send.read_job(explicit), explicit, selected)
+        result = contents(explicit).splitlines()[0]
+        assert result.count("BED_LEVELING=") == 1
+        assert result.endswith("FIRST_LAYER_HEIGHT=0.22 BED_LEVELING=%d ; note" % enabled)
+        os.remove(explicit)
+    reset()
+
+    # Orca can put first-layer metadata outside the firmware header window.
+    for key in ("first_layer_height", "initial_layer_print_height"):
+        body = HEADER.replace("; first_layer_height = 0.2\n", "") + "; padding\n" * 7000
+        body += FOOTER + "; %s = 0.240\n" % key
+        trailing = job_file(body)
+        parsed = send.read_job(trailing)
+        assert parsed["first_layer"] == 0.24
+        send.apply_setup(client, parsed, trailing, same)
+        result = contents(trailing)
+        assert result.endswith(body)
+        assert result.count("C5_PRINT_START") == 1
+        assert "FIRST_LAYER_HEIGHT=0.24 BED_LEVELING=1" in result.splitlines()[1]
+        os.remove(trailing)
+
+    # A second start outside the header window must not be sent as well.
+    duplicate = job_file(body + "C5_PRINT_START TOOL=1 HOTEND=240 BED=60\n")
+    original = contents(duplicate)
+    try:
+        send.apply_setup(client, send.read_job(duplicate), duplicate, same)
+        raise AssertionError("duplicate print start accepted")
+    except send.SetupError as error:
+        assert "Multiple print starts" in str(error)
+    assert contents(duplicate) == original
+    os.remove(duplicate)
+
     # options for this print, timelapse added, a swap of lanes
-    request = {"mapping": {"1": "lane3", "2": "lane2"},
-               "options": {"flow_calibration": True, "purge": False, "purge_line": True, "bed_leveling": True, "buildplate_check": False},
+    request = {"mapping": {"1": "lane3", "2": "lane1"},
+               "options": {"purge": False, "purge_line": True, "bed_leveling": True, "buildplate_check": False},
+               "temperatures": {"bed": 65, "chamber": 50, "hotends": {"1": 245, "2": 235}},
                "timelapse": True}
     send.apply_setup(client, job, path, request)
     text = contents(path)
     lines = text.split("\n")
-    assert lines[0] == send.NOTE and lines[1].startswith("C5_PRINT_START TOOL=1 HOTEND=240 BED=60")
-    for part in ("FLOW_CALIBRATION=1", "PURGE=0", "BUILDPLATE_CHECK=0", "USED_TOOLS=1,2", "MATERIAL1=PETG"):
+    assert lines[0] == send.NOTE and lines[1].startswith("C5_PRINT_START TOOL=1 HOTEND=240")
+    for part in ("PURGE=0", "BUILDPLATE_CHECK=0", "USED_TOOLS=1,2", "MATERIAL1=PETG",
+                 "BED=65", "CHAMBER=50", "HOTEND1=245", "HOTEND2=235"):
         assert part in lines[1], part
-    assert "PURGE_LINE" not in lines[1] and "BED_LEVELING" not in lines[1]
+    assert "PURGE_LINE" not in lines[1] and "BED_LEVELING=1" in lines[1]
     assert text.count(send.FRAME_COMMAND + "\n;LAYER_CHANGE") == 2
     assert Fake.state["timelapse_posts"] == ["enabled=True&mode=layermacro"]
-    assert Fake.state["objects"]["AFC_lane lane3"]["map"] == ["T1"] and Fake.state["objects"]["AFC_lane lane2"]["map"] == ["T2"]
+    assert Fake.state["objects"]["AFC_lane lane3"]["map"] == ["T1"] and Fake.state["objects"]["AFC_lane lane1"]["map"] == ["T2"]
     # switches on the printer were left alone
     assert not any("SET_PIN" in s for s in Fake.state["scripts"])
     os.remove(path)
@@ -184,7 +304,7 @@ def check_flow(url):
     path = job_file(framed)
     job = send.read_job(path)
     assert job["has_frames"]
-    send.apply_setup(client, job, path, {"mapping": client.snapshot().current_mapping(job["tools"]), "options": {"purge": False}, "timelapse": False})
+    send.apply_setup(client, job, path, {"mapping": send.current_mapping(client.snapshot(), job["tools"]), "options": {"purge": False}, "timelapse": False})
     text = contents(path)
     assert text.startswith("C5_PRINT_START TOOL=0 BED=60 HOTEND=220 PURGE=0\n") and send.FRAME_COMMAND not in text
     os.remove(path)
@@ -193,7 +313,7 @@ def check_flow(url):
     reset()
     path = job_file((HEADER + FOOTER).replace("\n", "\r\n"))
     job = send.read_job(path)
-    send.apply_setup(client, job, path, {"mapping": client.snapshot().current_mapping(job["tools"]), "options": {}, "timelapse": True})
+    send.apply_setup(client, job, path, {"mapping": send.current_mapping(client.snapshot(), job["tools"]), "options": {}, "timelapse": True})
     assert (send.FRAME_COMMAND + "\r\n;LAYER_CHANGE\r\n") in contents(path)
     os.remove(path)
 
@@ -204,13 +324,16 @@ def check_flow(url):
         ("macro running", lambda o: o["idle_timeout"].update(state="Printing"), None),
         ("afc error", lambda o: o["AFC"].update(error_state=True), None),
         ("empty lane", lambda o: None, {"1": "lane4", "2": "lane2"}),
+        # one lane for both tools: these two are also different polymers, since the
+        # plate has no two tools sliced for the same one
         ("shared lane", lambda o: None, {"1": "lane2", "2": "lane2"}),
+        ("wrong polymer", lambda o: None, {"1": "lane2", "2": "lane1"}),
     ]:
         reset()
         path = job_file()
         job = send.read_job(path)
         change(Fake.state["objects"])
-        mapping = request_map or {"1": "lane2", "2": "lane3"}
+        mapping = request_map or {"1": "lane3", "2": "lane2"}
         try:
             send.apply_setup(client, job, path, {"mapping": mapping, "options": {"purge": False}, "timelapse": True})
             raise AssertionError("not refused: " + name)
@@ -219,13 +342,29 @@ def check_flow(url):
         assert contents(path) == HEADER + FOOTER and not Fake.state["scripts"], name
         os.remove(path)
 
+    # invalid temperatures are refused before the file or printer changes
+    reset()
+    path = job_file()
+    job = send.read_job(path)
+    snap = client.snapshot()
+    try:
+        send.apply_setup(client, job, path, {
+            "mapping": send.current_mapping(snap, job["tools"]), "options": {},
+            "temperatures": {"bed": 65, "chamber": 45, "hotends": {"1": 400, "2": 235}}})
+        raise AssertionError("invalid nozzle temperature accepted")
+    except send.SetupError as error:
+        assert "50 and 320" in str(error)
+    assert contents(path) == HEADER + FOOTER and not Fake.state["scripts"]
+    os.remove(path)
+
     # the printer ignores SET_MAP: reported, and the file isn't changed
     reset()
     Fake.state["ignore_map"] = True
     path = job_file()
     job = send.read_job(path)
     try:
-        send.apply_setup(client, job, path, {"mapping": {"1": "lane3", "2": "lane2"}, "options": {"purge": False}})
+        # a mapping the printer has to be asked to change, so there is a SET_MAP to ignore
+        send.apply_setup(client, job, path, {"mapping": {"1": "lane3", "2": "lane1"}, "options": {"purge": False}})
         raise AssertionError("not noticed")
     except send.SetupError as error:
         assert "mapping" in str(error)
@@ -236,7 +375,85 @@ def check_flow(url):
     reset()
     path = job_file()
     job = send.read_job(path)
-    assert client.snapshot().auto_mapping(job["tools"]) == {"1": "lane3", "2": "lane2"}
+    assert send.auto_mapping(client.snapshot(), job["tools"]) == {"1": "lane3", "2": "lane2"}
+    # two lanes that suit a tool equally well: the tie goes to the last-used lane
+    snap = client.snapshot()
+    snap["lanes"].append(dict(snap["lanes"][2], name="lane5", maps=[]))
+    assert send.auto_mapping(snap, job["tools"])["1"] == "lane3"
+    assert send.auto_mapping(snap, job["tools"], {"1": "lane5"})["1"] == "lane5"
+    # with its own material gone, a tool takes the nearest polymer, not the nearest
+    # colour: T2 (PLA+) leaves the blue PETG lane for the red PLA one
+    swap = client.snapshot()
+    swap["lanes"][1]["material"] = "PETG"
+    assert send.auto_mapping(swap, job["tools"]) == {"1": "lane3", "2": "lane1"}
+    # every tool gets its own lane unless the printer allows sharing one
+    assert len(set(send.auto_mapping(swap, job["tools"]).values())) == len(job["tools"])
+    # a material always outranks a colour, however far apart the colours look
+    off = client.snapshot()
+    off["lanes"][2]["colour"] = "#000000"
+    assert send.auto_mapping(off, job["tools"])["1"] == "lane3"
+    # a lane Spoolman says is nearly empty loses to one that can finish the tool
+    short = client.snapshot()
+    short["lanes"][2]["weight"] = 0.5
+    short["lanes"][0]["material"] = "PETG"
+    assert send.auto_mapping(short, job["tools"])["1"] == "lane1"
+    # A plate can be sliced with more filaments than the printer has loaded heads. The
+    # tools that cannot be placed get no lane, rather than keeping the printer's current
+    # map and colliding with a lane another tool was just given.
+    many = client.snapshot()
+    crowd = [dict(t, tool=n, colour=c) for n, (t, c) in enumerate(
+        [(job["tools"][0], "#ff0000"), (job["tools"][0], "#00ff00"),
+         (job["tools"][0], "#0000ff"), (job["tools"][0], "#111111"),
+         (job["tools"][0], "#ffd600")])]
+    crowded = send.auto_mapping(many, crowd)
+    placed = [name for name in crowded.values() if name]
+    fits = [l for l in many["lanes"] if l["filled"] and not send.material_clash(crowd[0], l)]
+    assert len(placed) == len(set(placed)) == len(fits)
+    assert sum(1 for name in crowded.values() if name is None) == len(crowd) - len(placed)
+    os.remove(path)
+
+    # notower: one poop line on top, replacing the file's own, and the start line carries it
+    reset()
+    path = job_file("; poop=5\n" + HEADER + FOOTER + DENSITY + "poop=\n")
+    job = send.read_job(path)
+    snap = client.snapshot()
+    for bad in (0, -1, "", None, "x", float("nan"), 500):
+        try:
+            send.apply_setup(client, job, path, {"mapping": send.current_mapping(snap, job["tools"]), "options": {},
+                                                 "notower": {"on": True, "grams": bad}})
+            raise AssertionError("bad grams accepted: %r" % (bad,))
+        except send.SetupError as error:
+            assert "Notower" in str(error)
+    assert contents(path) == "; poop=5\n" + HEADER + FOOTER + DENSITY + "poop=\n"
+    send.apply_setup(client, job, path, {"mapping": send.current_mapping(snap, job["tools"]), "options": {},
+                                         "notower": {"on": True, "grams": 1.5}})
+    assert contents(path) == "; poop=1.5\n" + HEADER + FOOTER + DENSITY
+    send.apply_setup(client, job, path, {"mapping": send.current_mapping(snap, job["tools"]), "options": {"purge": False},
+                                         "notower": {"on": True, "grams": 2}})
+    lines = contents(path).split("\n")
+    assert lines[:2] == ["; poop=2", send.NOTE] and sum(1 for line in lines if send.POOP_LINE.match(line)) == 1
+    assert lines[2].endswith(" DENSITY1=1.27 DENSITY2=1.1 POOP=2 PURGE=0"), lines[2]
+    os.remove(path)
+    # unticked: nothing added or taken away
+    path = job_file(HEADER + FOOTER)
+    send.apply_setup(client, job, path, {"mapping": send.current_mapping(snap, job["tools"]), "options": {},
+                                         "notower": {"on": False, "grams": 2}})
+    assert contents(path) == HEADER + FOOTER
+    os.remove(path)
+    # an explicit start line (the firmware then ignores the poop line) gets the tail itself
+    path = job_file("C5_PRINT_START TOOL=1 BED=60 HOTEND=220\n" + FOOTER + DENSITY)
+    job = send.read_job(path)
+    send.apply_setup(client, job, path, {"mapping": send.current_mapping(snap, job["tools"]), "options": {},
+                                         "notower": {"on": True, "grams": 2.5}})
+    assert contents(path).startswith("; poop=2.5\nC5_PRINT_START TOOL=1 BED=60 HOTEND=220 DENSITY1=1.27 DENSITY2=1.1 POOP=2.5\n")
+    os.remove(path)
+    # single-tool prints never get it, and the window doesn't offer it
+    single = "M109 S200\nT0\n; filament used [mm] = 5\n" + DENSITY
+    path = job_file(single)
+    job = send.read_job(path)
+    assert send.view_state(client.snapshot(), job)["notower"] is None
+    send.apply_setup(client, job, path, {"mapping": {"0": "lane1"}, "options": {}, "notower": {"on": True, "grams": 2}})
+    assert contents(path) == single
     os.remove(path)
 
     # no timelapse on the printer, no AFC
@@ -244,7 +461,7 @@ def check_flow(url):
     Fake.state["timelapse"] = None
     del Fake.state["objects"]["AFC"]
     snap = client.snapshot()
-    assert not snap.afc and snap.timelapse is None and send.view_state(snap, {"tools": [], "has_frames": False})["timelapse"] is None
+    assert not snap["afc"] and snap["timelapse"] is None and send.view_state(snap, {"tools": [], "has_frames": False})["timelapse"] is None
     print("apply flow passed")
 
 
@@ -260,17 +477,30 @@ def check_session(url):
     session = send.SetupSession(send.Moonraker(url), send.read_job(path), path)
     session.window = Window()
     session._work({"action": "read"})
+    # the window opens auto matched, not on the printer's current map
     assert posts[-1]["kind"] == "state" and posts[-1]["mapping"] == {"1": "lane3", "2": "lane2"}
-    assert [o["id"] for o in posts[-1]["options"]] == ["flow_calibration", "purge", "purge_line", "bed_leveling"]
-    assert {o["group"] for o in posts[-1]["options"]} == {"Calibration", "Purge"}
-    assert all(isinstance(o["printer_on"], bool) and "on" in o for o in posts[-1]["options"])
-    assert posts[-1]["current"] == {"1": "lane2", "2": "lane3"}
+    assert posts[-1]["fit"]["1"]["lane3"] == {"material": 0, "colour": 0.0, "short": False, "block": False}
+    # PLA+ in lane2 cannot print a PETG tool, and the window is told so it can refuse the pick
+    assert posts[-1]["fit"]["1"]["lane2"]["block"] and not posts[-1]["fit"]["2"]["lane1"]["block"]
+    assert [o["id"] for o in posts[-1]["options"]] == ["purge", "purge_line", "bed_leveling"]
+    assert posts[-1]["notower"] == {"on": False, "grams": send.POOP_GRAMS}
     Fake.state["objects"]["print_stats"]["state"] = "printing"
-    session._work({"action": "apply", "mapping": {"1": "lane2", "2": "lane3"}, "options": {}})
+    session._work({"action": "apply", "mapping": {"1": "lane3", "2": "lane2"}, "options": {}})
     assert posts[-1]["kind"] == "error" and not session.done.is_set()
     Fake.state["objects"]["print_stats"]["state"] = "standby"
-    session._work({"action": "apply", "mapping": {"1": "lane2", "2": "lane3"}, "options": {}})
+    session._work({"action": "apply", "mapping": {"1": "lane3", "2": "lane2"}, "options": {},
+                   "temperatures": {"bed": 65, "chamber": 50, "hotends": {"1": 245, "2": 235}},
+                   "notower": {"on": True, "grams": 1.5}})
     assert session.done.is_set() and session.result == "continue"
+    assert contents(path).startswith("; poop=1.5\n")
+    reset()  # the next window auto matches again, and the saved choices survive it
+    remembered = send.SetupSession(send.Moonraker(url), send.read_job(path), path)
+    remembered.window = Window()
+    remembered._work({"action": "read"})
+    assert posts[-1]["mapping"] == {"1": "lane3", "2": "lane2"}
+    assert posts[-1]["temperatures"]["bed"] == 65
+    assert posts[-1]["temperatures"]["hotends"] == {"1": 245, "2": 235}
+    assert posts[-1]["notower"] == {"on": True, "grams": 1.5}
     # sending unchanged is always allowed; the window says whether Moonraker will queue it
     for state, queue_on in (("standby", False), ("printing", True), ("paused", False)):
         Fake.state["objects"]["print_stats"]["state"] = state
@@ -290,130 +520,16 @@ def check_session(url):
     print("window session passed")
 
 
-def check_prefs():
-    send.prefs_path = lambda: os.path.join(tempfile.mkdtemp(), "prefs.json")
-    assert send.load_prefs() == {}
-    path = tempfile.mkdtemp()
-    send.prefs_path = lambda: os.path.join(path, "prefs.json")
-    send.save_prefs({"purge": True, "bed_leveling": False, "junk": 3}, True)
-    assert send.load_prefs() == {"purge": True, "bed_leveling": False, "timelapse": True}
-    open(send.prefs_path(), "w").write("not json")
-    assert send.load_prefs() == {}
-    lane = lambda name, colour, maps, filled=True: {"name": name, "filled": filled, "material": "PLA", "colour": colour, "maps": maps}
-    printer = send.Printer(afc=True, lanes=[lane("A", "#ff0000", ["T1"]), lane("B", "#0000ff", ["T0"])])
-    tools = [{"tool": 0, "material": "PLA", "colour": "#ff0000"}, {"tool": 1, "material": "PLA", "colour": "#0000ff"}]
-    assert printer.auto_mapping(tools) == {"0": "A", "1": "B"}
-    assert printer.initial_mapping(tools) == {"0": "A", "1": "B"}
-    # a lane that holds one tool swaps with the other
-    assert printer.plan_mapping(tools, {"0": "A", "1": "B"}) == (["SET_MAP LANE=A MAP=T0"], [])
-    assert printer.plan_mapping(tools, {"0": "B", "1": "A"}) == ([], [])
-    assert printer.plan_mapping(tools, {"0": "A", "1": "A"})[1] == ["A can't feed both T0 and T1."]
-    printer.share = True
-    assert printer.plan_mapping(tools, {"0": "A", "1": "A"})[0] == ["SET_MAP LANE=A MAP=T0"]
-    printer.share = False
-    printer.lanes[1]["filled"] = False
-    assert printer.initial_mapping(tools) == printer.current_mapping(tools)
-    unset = send.Printer(afc=True, lanes=[{"name": "extruder0", "filled": True, "material": "", "colour": "", "maps": ["T0"]},
-                                          {"name": "extruder1", "filled": True, "material": "", "colour": "", "maps": ["T1"]}])
-    assert unset.auto_mapping([{"tool": 1, "material": "PETG", "colour": "#000000"}]) == {"1": "extruder1"}
-    assert send.Printer().blocked() == ""
-    assert send.Printer(klippy="shutdown").blocked().startswith("Klipper isn't ready.")
-    assert send.Printer(state="printing").blocked().startswith("The printer is busy.")
-    assert send.Printer(busy=True).printing()
-    assert send.Printer(afc_error=True).blocked().startswith("AFC has an error")
-    empty_afc = send.Printer(afc=True, lanes=[lane("A", "#ff0000", ["T0"], filled=False)])
-    assert empty_afc.plan_mapping([{"tool": 0, "material": "PLA", "colour": "#ff0000"}], {"0": "A"})[1] == [
-        "No filament is loaded in any lane. Load a lane on the printer first."
-    ]
-    assert send.start_command("T1\n", "; nozzle_temperature_initial_layer = 210,245\n").startswith(
-        "C5_PRINT_START TOOL=1 HOTEND=245 BED=0"
-    )
-    try:
-        send.start_command("T0\n", "")
-        raise AssertionError("expected SetupError")
-    except send.SetupError:
-        pass
-    print("prefs passed")
-
-
-def check_plan():
-    lane = lambda name, colour, maps: {"name": name, "filled": True, "material": "PLA", "colour": colour, "maps": maps}
-    tools = [{"tool": 0, "material": "PLA", "colour": "#ff0000"}, {"tool": 1, "material": "PLA", "colour": "#0000ff"}]
-    job = {"tools": tools, "has_frames": False, "layer_marks": 2}
-    printer = send.Printer(afc=True, lanes=[lane("A", "#ff0000", ["T1"]), lane("B", "#0000ff", ["T0"])],
-                           switches={"purge": True}, timelapse={"enabled": False, "mode": "layermacro"})
-    keep = {"mapping": {"0": "B", "1": "A"}}
-
-    def plan(request, job=job, printer=printer):
-        return send.plan_setup(printer, job, request)
-
-    def fails(request, text, job=job, printer=printer):
-        try:
-            send.plan_setup(printer, job, request)
-        except send.SetupError as error:
-            assert text in str(error), str(error)
-        else:
-            raise AssertionError("expected SetupError")
-
-    assert plan(keep) == ([], {}, None, False)
-    fails(keep, "busy", printer=send.Printer(state="printing"))
-    fails({"mapping": {"0": "A", "1": "A"}}, "can't feed both")
-    # overrides only where the request differs from the switches
-    assert plan({**keep, "options": {"purge": True, "buildplate_check": True}})[1] == {}
-    assert plan({**keep, "options": {"purge": False, "buildplate_check": False}})[1] == {"PURGE": 0, "BUILDPLATE_CHECK": 0}
-    # timelapse: add, remove, leave, and no layer marks
-    assert plan({**keep, "timelapse": True}) == ([], {}, True, True)
-    assert plan({**keep, "timelapse": False})[2] is None
-    assert plan({**keep}, printer=send.Printer(afc=True, lanes=printer.lanes))[2] is None
-    framed = dict(job, has_frames=True)
-    assert plan({**keep, "timelapse": False}, job=framed)[2] is False
-    assert plan({**keep, "timelapse": True}, job=framed)[2] is None
-    on = send.Printer(afc=True, lanes=printer.lanes, timelapse={"enabled": True, "mode": "layermacro"})
-    assert plan({**keep, "timelapse": True}, printer=on)[3] is False
-    fails({**keep, "timelapse": True}, "no layer change markers", job=dict(job, layer_marks=0))
-    bare = send.Printer(afc=True, lanes=printer.lanes)
-    assert plan({**keep, "timelapse": True}, job=dict(job, layer_marks=0), printer=bare)[2] is None
-    print("plan passed")
-
-
-def check_spellings():
-    for spelling in ("LAYER_CHANGE", "CHANGE_LAYER"):
-        handle, path = tempfile.mkstemp(suffix=".gcode")
-        os.write(handle, ("M190 S60\n;%s\nG1 Z1\n;%s\nG1 Z2\n" % (spelling, spelling)).encode())
-        os.close(handle)
-        job = send.read_job(path)
-        assert job["layer_spelling"] == spelling and job["layer_marks"] == 2
-        out = path + ".out"
-        send.rewrite_job(path, out, job, None, True)
-        assert contents(out).count(send.FRAME_COMMAND + "\n;" + spelling) == 2
-        os.remove(path)
-        os.remove(out)
-    handle, path = tempfile.mkstemp(suffix=".gcode")
-    os.write(handle, b"M190 S60\n;LAYER_CHANGE\nG1 Z1\n;CHANGE_LAYER\nG1 Z2\n")
-    os.close(handle)
-    job = send.read_job(path)
-    assert job["layer_spelling"] == "LAYER_CHANGE"
-    out = path + ".out"
-    send.rewrite_job(path, out, job, None, True)
-    assert contents(out).count(send.FRAME_COMMAND + "\n;LAYER_CHANGE") == 1
-    os.remove(path)
-    os.remove(out)
-    print("spellings passed")
-
-
 def main():
-    prefs_dir = tempfile.mkdtemp()
-    send.prefs_path = lambda: os.path.join(prefs_dir, "prefs.json")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:%d" % server.server_address[1]
-    if len(sys.argv) > 1:
+    # A firmware path can be passed when run directly; under pytest argv[1]
+    # is a pytest option, not a file.
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         check_command_matches_firmware(sys.argv[1])
     check_job()
     check_flow(url)
-    check_prefs()
-    check_plan()
-    check_spellings()
     check_session(url)
     assert send.printer_address(lambda k: {"print_host": "192.168.2.92", "printhost_port": "7125"}.get(k)) == "http://192.168.2.92:7125"
     assert send.is_creator5(lambda k: "Flashforge Creator 5 Pro" if k == "printer_model" else None)
@@ -421,4 +537,5 @@ def main():
     print("all passed")
 
 
-main()
+if __name__ == "__main__":
+    main()

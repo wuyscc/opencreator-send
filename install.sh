@@ -83,7 +83,7 @@ if [ "$MODE" = "uninstall" ]; then
     fi
     rm -f "$TARGET" "$TARGET.bak"
     if [ "$PURGE" = 1 ]; then
-        rm -f "$TARGET_DIR/opencreator_send_prefs.json" "$TARGET_DIR/opencreator_send.log"
+        rm -f "$TARGET_DIR/opencreator_send.prefs.json" "$TARGET_DIR/opencreator_send_prefs.json" "$TARGET_DIR/opencreator_send.log"
     fi
     rmdir "$TARGET_DIR" 2>/dev/null || true
     echo "Removed OpenCreator Send from $TARGET_DIR"
